@@ -33,16 +33,18 @@ API = os.environ.get("PREDICTED_API_URL", "https://api.predicted.gg")
 HL = "https://api.hyperliquid.xyz/info"
 USER_AGENT = "cinder-tide-crypto"
 
-TP_DAY = 0.03          # +3% day return: lock the day flat
-STOP_ATTEMPT = -0.015  # -1.5% from attempt entry equity: flatten attempt
+TP_DAY = 0.15          # bos 29 Des: TP-lock +15% kumulatif pasangan kontra
+STOP_ATTEMPT = -0.10   # bos 29 Des: stoploss -10% kumulatif (guard keras)
 TRAIL_ARM = 0.018      # trailing guard arms at +1.8% day return
 TRAIL_GIVE = 0.012     # bank after 1.2pp giveback from day peak
 MAX_ATTEMPTS = 2
 VOL_TARGET = 0.035     # target daily equity sigma
-GROSS_MIN, GROSS_MAX = 0.8, 4.5
+GROSS_MIN, GROSS_MAX = 0.8, 5.0  # bos 29 Des: leverage 5x tetap
+LEVERAGE = 5.0
+STAGE_CAPITAL = [10_000.0, 20_000.0, 30_000.0, None]  # tangga DCA modal membesar, sama Meridian
 SLICE_FRAC = 0.225     # per-order slice, under the 25% of equity cap
 PROTECT_CUM = 0.06     # cumulative >= +6%: half gross
-BANK_CUM = 0.12        # cumulative >= +12%: flat, bank the race
+BANK_CUM = 0.15        # TP-lock +15% kumulatif: flat + banked
 FINAL_FLATTEN = datetime(2027, 1, 4, 21, 40, tzinfo=timezone.utc)
 POLL_SEC = 60
 
@@ -268,6 +270,57 @@ class Bot:
                      score=round(score, 5), cumulative=round(cum, 5))
         self.save()
 
+    def coin_price(self) -> float:
+        try:
+            mids = hl_post({"type": "allMids"})
+            return float(mids[self.state["coin"]])
+        except Exception:
+            return 0.0
+
+    def staged_entry(self, equity: float) -> None:
+        """Tangga DCA pasangan kontra selaras Meridian: modal
+        10rb/20rb/30rb/sisa x leverage 5x. Posisi awal Cinder 0,8x
+        (~$80rb) dihitung tahap 1+sebagian 2; tambahan berikut
+        $70rb -> $150rb -> sisa sampai gross 5x equity. Trigger sama
+        Meridian: harga melawan >=0,3% (averaging), konfirmasi >=0,3%,
+        atau 30 menit (ritme :27/:57 WIB dari start Cinder 05:27)."""
+        stage = int(self.state.get("staged_stage") or 0)
+        adds = [70_000.0, 150_000.0, None]
+        if stage < 1 or stage > len(adds):
+            return
+        add = adds[stage - 1]
+        if add is None:
+            add = max(LEVERAGE * equity - 300_000.0, 0.0)
+        if add <= 500:
+            self.state["staged_stage"] = stage + 1
+            self.save()
+            return
+        price = self.coin_price()
+        last_price = float(self.state.get("staged_last_price") or 0)
+        last_ts = float(self.state.get("staged_last_ts") or 0)
+        now_ts = time.time()
+        if last_price and price:
+            move = (price / last_price - 1) * self.state["direction"]
+            averaging = move <= -0.003
+            confirm = move >= 0.003
+            waited = now_ts - last_ts >= 1800
+            if not (averaging or confirm or waited):
+                return
+            trigger = "averaging" if averaging else ("trend_confirm" if confirm else "30min")
+        else:
+            trigger = "first"
+        self.log("staged_entry", stage=stage + 1, trigger=trigger,
+                 coin=self.state["coin"], direction=self.state["direction"],
+                 price=price, add_notional=round(add, 2), leverage=LEVERAGE)
+        self.state["gross"] = add / equity
+        self.save()
+        if self.enter(equity):
+            self.state.update(staged_stage=stage + 1,
+                              staged_last_price=price, staged_last_ts=now_ts,
+                              gross=LEVERAGE)
+            self.save()
+            self.log("staged_done", stage=stage + 1, gross_target_x=LEVERAGE)
+
     def tick(self) -> None:
         equity = self.venue.equity()
         # Bad-read guard: zero/extreme jumps never trigger a guard action.
@@ -286,10 +339,13 @@ class Bot:
         day = now.strftime("%Y-%m-%d")
         positions = self.open_positions()
         if day != self.state["day"]:
-            if positions:
-                self.flatten("day_rollover")
-                positions = []
-            self.new_day(day, equity)
+            # Pair mode bos 29 Des: NEAR short tetap lintas hari, tanpa
+            # flatten/sinyal baru; hanya reset penanda hari.
+            self.state.update(day=day, day_start_equity=equity,
+                              peak_day_return=0.0)
+            self.log("new_day_pair", day=day, equity=equity,
+                     coin=self.state["coin"], direction=self.state["direction"])
+            self.save()
         day_start = self.state["day_start_equity"] or equity
         day_return = equity / day_start - 1
         cumulative = equity / self.state["start_equity"] - 1
@@ -308,6 +364,12 @@ class Bot:
             self.state["banked"] = True
             self.save()
             return
+        if cumulative <= STOP_ATTEMPT and not self.state["banked"]:
+            self.flatten("stoploss_10pct")
+            self.state.update(banked=True, locked=True)
+            self.save()
+            self.log("stoploss", cumulative=round(cumulative, 5))
+            return
         if cumulative >= BANK_CUM and not self.state["banked"]:
             self.flatten("bank_cumulative")
             self.state.update(banked=True, locked=True)
@@ -318,24 +380,11 @@ class Bot:
             if positions:
                 self.flatten("locked_cleanup")
             return
-        # Flat by 23:50 UTC: bank the day's split.
-        if now.hour == 23 and now.minute >= 50:
-            self.lock_day("midnight_bank")
-            return
+        # Pair mode: tanpa bracket harian/trail/midnight-bank; tangga DCA
+        # jalan sampai stoploss -10% / TP-lock +15% kumulatif / closed
+        # zona paid aman oleh pantauan bot.
         if positions:
-            attempt_entry = self.state["attempt_entry_equity"] or day_start
-            attempt_return = equity / attempt_entry - 1
-            if day_return >= TP_DAY:
-                self.lock_day("tp_day")
-            elif (self.state["peak_day_return"] >= TRAIL_ARM
-                  and day_return <= self.state["peak_day_return"] - TRAIL_GIVE):
-                self.lock_day("trail_guard")
-            elif attempt_return <= STOP_ATTEMPT:
-                self.flatten("attempt_stop")
-                self.state["cooldown_until"] = time.time() + 300
-                self.save()
-                self.log("attempt_stopped", attempts=self.state["attempts"],
-                         attempt_return=round(attempt_return, 5))
+            self.staged_entry(equity)
             return
         # Flat: enter (first attempt, or retry after stop + cooldown).
         if (self.state["coin"] and self.state["attempts"] < MAX_ATTEMPTS
