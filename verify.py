@@ -70,6 +70,8 @@ def main() -> int:
     check("mppm_par", abs(mppm([0.0] * 8)) < 1e-9)
     src = (ROOT / "bot.py").read_text() + (ROOT / "main.py").read_text()
     check("no_committed_key", "CT_API_KEY" in src and "agt_" not in src)
+    check("atomic_state_save", "os.replace(tmp, self.state_path)" in src)
+    check("tick_logs_commit8", "commit8=self.commit8" in src)
     print("FAILS:", fails if fails else "none")
     return 1 if fails else 0
 

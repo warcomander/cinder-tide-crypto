@@ -166,7 +166,12 @@ class Bot:
                 "last_equity": 0.0, "bad_reads": 0}
 
     def save(self) -> None:
-        self.state_path.write_text(json.dumps(self.state, indent=2))
+        # Atomic replace: a kill/restart mid-write must never leave a
+        # truncated state file (day lock / attempts / seq would be lost
+        # and the bot could re-enter or reuse an order tag after restart).
+        tmp = self.state_path.with_suffix(self.state_path.suffix + ".tmp")
+        tmp.write_text(json.dumps(self.state, indent=2))
+        os.replace(tmp, self.state_path)
 
     def log(self, event: str, **fields: object) -> None:
         row = {"ts": now_utc().isoformat(), "event": event, **fields}
@@ -292,7 +297,9 @@ class Bot:
         self.log("tick", equity=round(equity, 2), day_return=round(day_return, 5),
                  cumulative=round(cumulative, 5), coin=self.state["coin"],
                  direction=self.state["direction"], locked=self.state["locked"],
-                 attempts=self.state["attempts"], positions=len(positions))
+                 attempts=self.state["attempts"], positions=len(positions),
+                 commit8=self.commit8,
+                 position_symbols=[p.get("symbol") for p in positions])
         self.save()
 
         if now >= FINAL_FLATTEN:
