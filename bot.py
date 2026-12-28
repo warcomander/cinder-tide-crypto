@@ -271,11 +271,17 @@ class Bot:
         self.save()
 
     def coin_price(self) -> float:
-        try:
-            mids = hl_post({"type": "allMids"})
-            return float(mids[self.state["coin"]])
-        except Exception:
-            return 0.0
+        for _ in range(3):
+            try:
+                mids = hl_post({"type": "allMids"})
+                return float(mids[self.state["coin"]])
+            except Exception:
+                time.sleep(2)
+        for pos in self.open_positions():
+            mark = float(pos.get("mark_price") or 0)
+            if mark:
+                return mark
+        return 0.0
 
     def staged_entry(self, equity: float) -> None:
         """Tangga DCA pasangan kontra selaras Meridian: modal
