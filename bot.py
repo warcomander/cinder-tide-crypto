@@ -1,0 +1,360 @@
+"""Cinder Tide Crypto — live bot for predicted-crypto-week-02 (stdlib only).
+
+One sharp loop, built for annualized MPPM(gamma=10) over UTC daily splits:
+each UTC day the bot picks the strongest trend among six liquid Hyperliquid
+perps (EMA24/96 on 15m candles + 24h momentum), sizes gross exposure by
+inverse volatility (target ~3.5% daily equity sigma, capped 0.8x-4.5x),
+and trades a daily bracket: +3% day-return locks the day flat, a -1.5%
+attempt stop flattens (at most 2 attempts a day), a trailing guard arms at
++1.8% and banks the day after a 1.2pp giveback, and everything is flat by
+23:50 UTC so the day's split is banked. Cumulative profit cuts exposure
+(protect): half gross above +6%, flat-and-banked above +12%. Outside the
+paid zone it presses at full measured size; it never churns intraday.
+
+Paper trading on predicted.gg only. The API key comes from CT_API_KEY and
+is never committed. Every race order is tagged mf1.<commit8>.<n>.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import statistics
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+BASES = ["BTC", "ETH", "SOL", "HYPE", "ZEC", "NEAR"]
+SYMBOLS = {b: f"{b}-PERP.HYPERLIQUID" for b in BASES}
+API = os.environ.get("PREDICTED_API_URL", "https://api.predicted.gg")
+HL = "https://api.hyperliquid.xyz/info"
+USER_AGENT = "cinder-tide-crypto"
+
+TP_DAY = 0.03          # +3% day return: lock the day flat
+STOP_ATTEMPT = -0.015  # -1.5% from attempt entry equity: flatten attempt
+TRAIL_ARM = 0.018      # trailing guard arms at +1.8% day return
+TRAIL_GIVE = 0.012     # bank after 1.2pp giveback from day peak
+MAX_ATTEMPTS = 2
+VOL_TARGET = 0.035     # target daily equity sigma
+GROSS_MIN, GROSS_MAX = 0.8, 4.5
+SLICE_FRAC = 0.225     # per-order slice, under the 25% of equity cap
+PROTECT_CUM = 0.06     # cumulative >= +6%: half gross
+BANK_CUM = 0.12        # cumulative >= +12%: flat, bank the race
+FINAL_FLATTEN = datetime(2027, 1, 4, 21, 40, tzinfo=timezone.utc)
+POLL_SEC = 60
+
+
+def now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def ema(vals: list[float], span: int) -> float:
+    k = 2.0 / (span + 1)
+    out = vals[0]
+    for v in vals[1:]:
+        out = v * k + out * (1 - k)
+    return out
+
+
+def hl_post(payload: dict) -> object:
+    req = urllib.request.Request(
+        HL, data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json", "User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read().decode())
+
+
+def trend_signal() -> tuple[str, int, float, float] | None:
+    """Return (base, direction, gross, score) for today's strongest trend."""
+    end_ms = int(time.time() * 1000)
+    start_ms = end_ms - 4 * 86400 * 1000
+    best = None
+    for base in BASES:
+        rows = hl_post({"type": "candleSnapshot",
+                        "req": {"coin": base, "interval": "15m",
+                                "startTime": start_ms, "endTime": end_ms}})
+        closes = [float(r["c"]) for r in rows]
+        if len(closes) < 200:
+            continue
+        fast = ema(closes[-48:], 24)
+        slow = ema(closes[-192:], 96)
+        mom24 = closes[-1] / closes[-97] - 1
+        score = 2.0 * (fast / slow - 1) + mom24
+        rets = [closes[i] / closes[i - 1] - 1 for i in range(len(closes) - 96, len(closes))]
+        vol_day = statistics.pstdev(rets) * math.sqrt(96)
+        if best is None or abs(score) > abs(best[3]):
+            gross = min(GROSS_MAX, max(GROSS_MIN, VOL_TARGET / vol_day)) if vol_day > 0 else 1.5
+            best = (base, 1 if score > 0 else -1, gross, score)
+    if best is None or abs(best[3]) < 0.003:
+        return None
+    return best
+
+
+def adverse_funding(base: str, direction: int) -> float:
+    try:
+        meta = hl_post({"type": "metaAndAssetCtxs"})
+        for uni, ctx in zip(meta[0]["universe"], meta[1]):
+            if uni["name"] == base:
+                rate = float(ctx.get("funding") or 0.0)
+                return rate if direction > 0 else -rate
+    except Exception:
+        pass
+    return 0.0
+
+
+class Venue:
+    def __init__(self, api_key: str) -> None:
+        self.api_key = api_key
+
+    def call(self, method: str, path: str, payload: dict | None = None) -> dict:
+        last = None
+        for attempt in range(4):
+            data = json.dumps(payload).encode() if payload is not None else None
+            req = urllib.request.Request(
+                API + path, data=data, method=method,
+                headers={"Content-Type": "application/json", "User-Agent": USER_AGENT,
+                         "Authorization": f"Bearer {self.api_key}"})
+            try:
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    return json.loads(resp.read().decode())
+            except urllib.error.HTTPError as exc:
+                body = exc.read().decode("utf-8", "replace")
+                raise RuntimeError(f"HTTP {exc.code} {path}: {body[:300]}") from exc
+            except Exception as exc:  # transient disconnects are common here
+                last = exc
+                time.sleep(2 * (attempt + 1))
+        raise RuntimeError(f"{path} unreachable: {last}")
+
+    def equity(self) -> float:
+        return float(self.call("GET", "/v1/account")["equity"])
+
+    def positions(self) -> list[dict]:
+        doc = self.call("GET", "/v1/positions")
+        return doc.get("items", []) if isinstance(doc, dict) else []
+
+    def order(self, client_id: str, symbol: str, side: str,
+              notional: float | None = None, qty: str | None = None) -> dict:
+        payload: dict = {"client_order_id": client_id, "symbol": symbol,
+                         "asset_class": "crypto", "side": side, "type": "market",
+                         "time_in_force": "gtc"}
+        if notional is not None:
+            payload["notional"] = f"{notional:.2f}"
+        if qty is not None:
+            payload["qty"] = qty
+        return self.call("POST", "/v1/orders", payload)
+
+
+class Bot:
+    def __init__(self) -> None:
+        self.venue = Venue(os.environ["CT_API_KEY"])
+        self.commit8 = os.environ["RACE_COMMIT8"].lower()
+        self.state_path = Path(os.environ.get("BOT_STATE", "bot_state.json"))
+        self.log_path = Path(os.environ.get("BOT_LOG", "bot_log.jsonl"))
+        self.state = self._load()
+
+    def _load(self) -> dict:
+        if self.state_path.exists():
+            return json.loads(self.state_path.read_text())
+        return {"day": "", "day_start_equity": 0.0, "start_equity": 0.0,
+                "locked": False, "banked": False, "attempts": 0,
+                "coin": "", "direction": 0, "gross": 0.0,
+                "attempt_entry_equity": 0.0, "peak_day_return": 0.0,
+                "cooldown_until": 0.0, "seq": int(time.time()),
+                "last_equity": 0.0, "bad_reads": 0}
+
+    def save(self) -> None:
+        self.state_path.write_text(json.dumps(self.state, indent=2))
+
+    def log(self, event: str, **fields: object) -> None:
+        row = {"ts": now_utc().isoformat(), "event": event, **fields}
+        with self.log_path.open("a") as fh:
+            fh.write(json.dumps(row) + "\n")
+        print(json.dumps(row), flush=True)
+
+    def next_id(self) -> str:
+        self.state["seq"] += 1
+        return f"mf1.{self.commit8}.{self.state['seq']}"
+
+    def open_positions(self) -> list[dict]:
+        return [p for p in self.venue.positions()
+                if abs(float(p.get("qty") or 0)) > 0
+                and p.get("symbol") in SYMBOLS.values()]
+
+    def enter(self, equity: float) -> bool:
+        base, direction, gross = (self.state["coin"], self.state["direction"],
+                                  self.state["gross"])
+        if adverse_funding(base, direction) > 0.0004:
+            gross *= 0.5
+            self.log("funding_guard", base=base, gross=round(gross, 3))
+        total = gross * equity
+        slice_cap = SLICE_FRAC * equity
+        side = "buy" if direction > 0 else "sell"
+        remaining, placed = total, 0
+        while remaining > 500:
+            size = min(slice_cap, remaining)
+            try:
+                resp = self.venue.order(self.next_id(), SYMBOLS[base], side, notional=size)
+                order = resp.get("order", {})
+                self.log("order", symbol=SYMBOLS[base], side=side,
+                         notional=round(size, 2), status=order.get("status"),
+                         filled_qty=order.get("filled_qty"), fees=order.get("fees"))
+                placed += 1
+            except Exception as exc:
+                self.log("order_error", symbol=SYMBOLS[base], error=str(exc)[:200])
+                break
+            remaining -= size
+            time.sleep(1)
+        self.save()
+        return placed > 0
+
+    def flatten(self, reason: str) -> int:
+        done = 0
+        for pos in self.open_positions():
+            qty = float(pos["qty"])
+            side = "sell" if qty > 0 else "buy"
+            mark = float(pos.get("mark_price") or pos.get("entry_price") or 0)
+            # Close in slices under ~22.5% of equity notional when priced.
+            remaining = abs(qty)
+            while remaining > 0:
+                if mark > 0 and remaining * mark > 22500:
+                    part = 22500 / mark
+                else:
+                    part = remaining
+                try:
+                    resp = self.venue.order(self.next_id(), pos["symbol"], side,
+                                            qty=repr(part))
+                    order = resp.get("order", {})
+                    self.log("flatten_order", symbol=pos["symbol"], side=side,
+                             qty=part, status=order.get("status"), reason=reason)
+                    done += 1
+                except Exception as exc:
+                    self.log("flatten_error", symbol=pos["symbol"],
+                             error=str(exc)[:200], reason=reason)
+                    break
+                remaining -= part
+                time.sleep(1)
+        self.save()
+        return done
+
+    def lock_day(self, reason: str) -> None:
+        self.flatten(reason)
+        self.state["locked"] = True
+        self.save()
+        self.log("day_locked", reason=reason, day=self.state["day"])
+
+    def new_day(self, day: str, equity: float) -> None:
+        self.state.update(day=day, day_start_equity=equity, locked=False,
+                          attempts=0, peak_day_return=0.0, cooldown_until=0.0)
+        signal = trend_signal()
+        if signal is None:
+            self.state.update(coin="", direction=0, gross=0.0, locked=True)
+            self.log("new_day_no_signal", day=day, equity=equity)
+        else:
+            base, direction, gross, score = signal
+            cum = equity / self.state["start_equity"] - 1 if self.state["start_equity"] else 0.0
+            if cum >= PROTECT_CUM:
+                gross *= 0.5
+            self.state.update(coin=base, direction=direction, gross=round(gross, 3))
+            self.log("new_day", day=day, equity=equity, coin=base,
+                     direction=direction, gross=round(gross, 3),
+                     score=round(score, 5), cumulative=round(cum, 5))
+        self.save()
+
+    def tick(self) -> None:
+        equity = self.venue.equity()
+        # Bad-read guard: zero/extreme jumps never trigger a guard action.
+        last = self.state.get("last_equity") or 0.0
+        if equity <= 0 or (last and abs(equity / last - 1) > 0.20):
+            self.state["bad_reads"] = self.state.get("bad_reads", 0) + 1
+            self.log("bad_equity_read", equity=equity, last=last)
+            self.save()
+            if self.state["bad_reads"] < 3:
+                return
+        self.state["bad_reads"] = 0
+        self.state["last_equity"] = equity
+        if not self.state["start_equity"]:
+            self.state["start_equity"] = equity
+        now = now_utc()
+        day = now.strftime("%Y-%m-%d")
+        positions = self.open_positions()
+        if day != self.state["day"]:
+            if positions:
+                self.flatten("day_rollover")
+                positions = []
+            self.new_day(day, equity)
+        day_start = self.state["day_start_equity"] or equity
+        day_return = equity / day_start - 1
+        cumulative = equity / self.state["start_equity"] - 1
+        self.state["peak_day_return"] = max(self.state["peak_day_return"], day_return)
+        self.log("tick", equity=round(equity, 2), day_return=round(day_return, 5),
+                 cumulative=round(cumulative, 5), coin=self.state["coin"],
+                 direction=self.state["direction"], locked=self.state["locked"],
+                 attempts=self.state["attempts"], positions=len(positions))
+        self.save()
+
+        if now >= FINAL_FLATTEN:
+            if positions:
+                self.flatten("final")
+            self.state["banked"] = True
+            self.save()
+            return
+        if cumulative >= BANK_CUM and not self.state["banked"]:
+            self.flatten("bank_cumulative")
+            self.state.update(banked=True, locked=True)
+            self.save()
+            self.log("banked", cumulative=round(cumulative, 5))
+            return
+        if self.state["banked"] or self.state["locked"]:
+            if positions:
+                self.flatten("locked_cleanup")
+            return
+        # Flat by 23:50 UTC: bank the day's split.
+        if now.hour == 23 and now.minute >= 50:
+            self.lock_day("midnight_bank")
+            return
+        if positions:
+            attempt_entry = self.state["attempt_entry_equity"] or day_start
+            attempt_return = equity / attempt_entry - 1
+            if day_return >= TP_DAY:
+                self.lock_day("tp_day")
+            elif (self.state["peak_day_return"] >= TRAIL_ARM
+                  and day_return <= self.state["peak_day_return"] - TRAIL_GIVE):
+                self.lock_day("trail_guard")
+            elif attempt_return <= STOP_ATTEMPT:
+                self.flatten("attempt_stop")
+                self.state["cooldown_until"] = time.time() + 300
+                self.save()
+                self.log("attempt_stopped", attempts=self.state["attempts"],
+                         attempt_return=round(attempt_return, 5))
+            return
+        # Flat: enter (first attempt, or retry after stop + cooldown).
+        if (self.state["coin"] and self.state["attempts"] < MAX_ATTEMPTS
+                and time.time() >= self.state["cooldown_until"]
+                and not (now.hour == 23 and now.minute >= 30)):
+            self.state["attempts"] += 1
+            self.state["attempt_entry_equity"] = equity
+            self.save()
+            if self.enter(equity):
+                self.log("entered", coin=self.state["coin"],
+                         direction=self.state["direction"],
+                         gross=self.state["gross"], attempt=self.state["attempts"])
+            else:
+                self.state["attempts"] -= 1
+                self.state["cooldown_until"] = time.time() + 300
+                self.save()
+
+    def run(self) -> int:
+        self.log("bot_start", commit8=self.commit8)
+        while True:
+            try:
+                self.tick()
+            except Exception as exc:
+                self.log("tick_error", error=str(exc)[:300])
+            time.sleep(POLL_SEC)
+
+
+if __name__ == "__main__":
+    raise SystemExit(Bot().run())
