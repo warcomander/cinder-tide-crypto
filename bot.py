@@ -64,7 +64,9 @@ RES_TOUCH_WINDOW_SEC = 12 * 3600
 # (rank<=50 gap>=$500) oleh pantauan gabungan.
 FIGHTER_FLOOR_ARM = 0.03
 FIGHTER_FLOOR_MIN = 0.01
-FIGHTER_FLOOR_GIVE = 0.02
+# Bos 29 Des 18:38 WIB restart sesudah overall_floor_lock: trailing
+# diperketat puncak-1pp (sebelumnya -2pp, giveback terlalu lebar).
+FIGHTER_FLOOR_GIVE = 0.01
 # Bos 29 Des 15:49 WIB mode profit bertahap cicil: attempt profit
 # mencapai tahap $4.000 (tengah rentang $3.000-$5.000 bos) -> flatten
 # + bank, anchor baru, mulai lagi DCA tangga kecil membesar
@@ -73,7 +75,9 @@ FIGHTER_FLOOR_GIVE = 0.02
 # balik 0; risiko cicil ulang maks 25% profit tahap). Fighter floor
 # trailing yang kena sebelum tahap penuh juga bank parsial + cicil
 # ulang, bukan lock permanen.
-STAGE_TARGET_USD = 4_000.0
+# Bos 29 Des 18:38 WIB: bank tahap dipercepat $3.000 (bawah rentang
+# $3.000-$4.000) supaya profit tahap terkunci lebih awal.
+STAGE_TARGET_USD = 3_000.0
 STAGE_RETAIN_FRAC = 0.75
 # Bos 29 Des 15:51 WIB batas minus per tahap: bank $3.000 jangan
 # tahap berikut dibiarkan -$5.000. Rugi maks satu tahap cicil =
