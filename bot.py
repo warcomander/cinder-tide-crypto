@@ -65,6 +65,17 @@ RES_TOUCH_WINDOW_SEC = 12 * 3600
 FIGHTER_FLOOR_ARM = 0.03
 FIGHTER_FLOOR_MIN = 0.01
 FIGHTER_FLOOR_GIVE = 0.02
+# Bos 29 Des 15:49 WIB mode profit bertahap cicil: attempt profit
+# mencapai tahap $4.000 (tengah rentang $3.000-$5.000 bos) -> flatten
+# + bank, anchor baru, mulai lagi DCA tangga kecil membesar
+# (modal 10rb/20rb/30rb/sisa x5), ulangi per tahap. Lantai keseluruhan
+# sesudah bank = anchor lama + 75% profit tahap (profit terbank tidak
+# balik 0; risiko cicil ulang maks 25% profit tahap). Fighter floor
+# trailing yang kena sebelum tahap penuh juga bank parsial + cicil
+# ulang, bukan lock permanen.
+STAGE_TARGET_USD = 4_000.0
+STAGE_RETAIN_FRAC = 0.75
+STAGE_TRANCHE1_NOTIONAL = 50_000.0  # modal 10rb x leverage 5
 POLL_SEC = 60
 
 
@@ -416,6 +427,98 @@ class Bot:
             self.log("resistance_entry_failed", price=price)
         return True
 
+    def staged_state(self, equity: float) -> dict:
+        """State mode profit bertahap cicil (bos 29 Des 15:49 WIB)."""
+        staged = self.state.get("staged_profit")
+        if not staged:
+            anchor = float(self.state.get("guard_base_equity")
+                           or self.state.get("attempt_entry_equity") or equity)
+            staged = {"stage": 1, "anchor_equity": anchor,
+                      "target_usd": STAGE_TARGET_USD,
+                      "banked_total_usd": 0.0, "banked_equity": 0.0,
+                      "overall_floor_equity": anchor,
+                      "pending_bank": "", "pending_restart": False,
+                      "bos_wib": "2026-12-29 15:49"}
+            self.state["staged_profit"] = staged
+            self.save()
+            self.log("staged_profit_init", stage=1,
+                     anchor_equity=round(anchor, 2),
+                     target_usd=STAGE_TARGET_USD,
+                     target_equity=round(anchor + STAGE_TARGET_USD, 2),
+                     overall_floor_equity=round(anchor, 2))
+        return staged
+
+    def bank_stage(self, equity: float, reason: str) -> None:
+        """Flatten + bank profit tahap, lalu cicil ulang dari tranche 1."""
+        staged = self.staged_state(equity)
+        self.flatten(reason)
+        if self.open_positions():
+            staged["pending_bank"] = reason
+            self.state["staged_profit"] = staged
+            self.save()
+            self.log("stage_bank_pending", reason=reason,
+                     positions=len(self.open_positions()))
+            return
+        bank_equity = self.venue.equity()
+        anchor = float(staged["anchor_equity"])
+        profit = bank_equity - anchor
+        staged.update(
+            stage=int(staged["stage"]) + 1,
+            anchor_equity=bank_equity,
+            banked_total_usd=float(staged.get("banked_total_usd") or 0.0)
+            + max(profit, 0.0),
+            banked_equity=bank_equity,
+            overall_floor_equity=(anchor + STAGE_RETAIN_FRAC * profit
+                                  if profit > 0
+                                  else float(staged["overall_floor_equity"])),
+            pending_bank="", pending_restart=True)
+        self.state["staged_profit"] = staged
+        self.state.update(banked=False, locked=False)
+        self.save()
+        self.log("stage_banked", reason=reason,
+                 stage_done=int(staged["stage"]) - 1,
+                 profit_usd=round(profit, 2),
+                 banked_total_usd=round(staged["banked_total_usd"], 2),
+                 bank_equity=round(bank_equity, 2),
+                 overall_floor_equity=round(staged["overall_floor_equity"], 2),
+                 next_target_equity=round(bank_equity + STAGE_TARGET_USD, 2))
+        self.restart_cicil(bank_equity)
+
+    def restart_cicil(self, equity: float) -> None:
+        """Mulai lagi dari awal: tranche 1 kecil, tangga membesar."""
+        staged = self.staged_state(equity)
+        if self.open_positions():
+            staged["pending_restart"] = False
+            self.state["staged_profit"] = staged
+            self.save()
+            return
+        anchor = float(staged["anchor_equity"])
+        self.state.update(coin="NEAR", direction=1, banked=False,
+                          locked=False, guard_base_equity=anchor,
+                          attempt_entry_equity=anchor,
+                          gross=STAGE_TRANCHE1_NOTIONAL / equity,
+                          staged_stage=0)
+        self.state["fighter"] = {
+            "active": True, "direction": 1, "base_equity": anchor,
+            "peak_guard": 0.0, "armed_at": time.time(),
+            "basis": "stage cicil restart NEAR long tranche1 modal10rbx5"}
+        self.save()
+        self.log("stage_restart_cicil", stage=int(staged["stage"]),
+                 anchor_equity=round(anchor, 2),
+                 tranche1_notional=STAGE_TRANCHE1_NOTIONAL,
+                 overall_floor_equity=round(staged["overall_floor_equity"], 2))
+        if self.enter(equity):
+            self.state.update(staged_stage=1, gross=LEVERAGE,
+                              staged_last_price=self.coin_price(),
+                              staged_last_ts=time.time())
+            staged["pending_restart"] = False
+        else:
+            staged["pending_restart"] = True
+            self.log("stage_restart_pending", stage=int(staged["stage"]))
+        self.state["staged_profit"] = staged
+        self.save()
+
+
     def tick(self) -> None:
         equity = self.venue.equity()
         # Bad-read guard: zero/extreme jumps never trigger a guard action.
@@ -447,12 +550,26 @@ class Bot:
         guard_base = float(self.state.get("guard_base_equity") or 0)
         guard_return = equity / guard_base - 1 if guard_base else cumulative
         self.state["peak_day_return"] = max(self.state["peak_day_return"], day_return)
+        staged = self.staged_state(equity)
+        fighter_peak = max(float((self.state.get("fighter") or {}).get("peak_guard") or 0.0),
+                           guard_return)
+        fighter_floor_eq = (guard_base * (1 + max(FIGHTER_FLOOR_MIN,
+                            fighter_peak - FIGHTER_FLOOR_GIVE))
+                            if guard_base and fighter_peak >= FIGHTER_FLOOR_ARM
+                            else None)
         self.log("tick", equity=round(equity, 2), day_return=round(day_return, 5),
                  cumulative=round(cumulative, 5), coin=self.state["coin"],
                  direction=self.state["direction"], locked=self.state["locked"],
                  attempts=self.state["attempts"], positions=len(positions),
                  guard_return=round(guard_return, 5),
                  resistance_arm=bool((self.state.get("resistance_arm") or {}).get("active")),
+                 stage=int(staged["stage"]),
+                 stage_profit_usd=round(equity - float(staged["anchor_equity"]), 2),
+                 stage_target_usd=STAGE_TARGET_USD,
+                 banked_total_usd=round(float(staged.get("banked_total_usd") or 0.0), 2),
+                 overall_floor_equity=round(float(staged["overall_floor_equity"]), 2),
+                 fighter_floor_equity=(round(fighter_floor_eq, 2)
+                                       if fighter_floor_eq else None),
                  commit8=self.commit8,
                  position_symbols=[p.get("symbol") for p in positions])
         self.save()
@@ -465,6 +582,28 @@ class Bot:
             return
         if self.resistance_arm_tick(equity, positions):
             return
+        staged = self.staged_state(equity)
+        if staged.get("pending_bank") and positions:
+            self.bank_stage(equity, str(staged["pending_bank"]))
+            return
+        if staged.get("pending_restart") and not positions:
+            self.restart_cicil(equity)
+            return
+        if positions and not self.state["banked"]:
+            if equity - float(staged["anchor_equity"]) >= STAGE_TARGET_USD:
+                self.bank_stage(equity, "stage_target")
+                return
+            if (float(staged.get("banked_total_usd") or 0.0) > 0
+                    and equity <= float(staged["overall_floor_equity"])):
+                self.flatten("overall_floor_lock")
+                fighter = self.state.get("fighter") or {}
+                fighter["active"] = False
+                self.state.update(fighter=fighter, banked=True, locked=True)
+                self.save()
+                self.log("overall_floor_lock", equity=round(equity, 2),
+                         overall_floor_equity=round(float(staged["overall_floor_equity"]), 2),
+                         banked_total_usd=round(float(staged["banked_total_usd"]), 2))
+                return
         fighter = self.state.get("fighter") or {}
         if fighter.get("active") and positions and not self.state["banked"]:
             peak = max(float(fighter.get("peak_guard") or 0.0), guard_return)
@@ -473,14 +612,10 @@ class Bot:
             if peak >= FIGHTER_FLOOR_ARM:
                 floor = max(FIGHTER_FLOOR_MIN, peak - FIGHTER_FLOOR_GIVE)
                 if guard_return <= floor:
-                    self.flatten("fighter_profit_floor")
-                    self.state.update(banked=True, locked=True)
-                    fighter["active"] = False
-                    self.state["fighter"] = fighter
-                    self.save()
                     self.log("fighter_profit_floor", guard_return=round(guard_return, 5),
                              peak_guard=round(peak, 5), floor=round(floor, 5),
                              equity=round(equity, 2))
+                    self.bank_stage(equity, "fighter_profit_floor")
                     return
             self.save()
         if guard_return <= STOP_ATTEMPT and not self.state["banked"]:
@@ -489,11 +624,8 @@ class Bot:
             self.save()
             self.log("stoploss", cumulative=round(cumulative, 5), guard_return=round(guard_return, 5))
             return
-        if guard_return >= BANK_CUM and not self.state["banked"]:
-            self.flatten("bank_cumulative")
-            self.state.update(banked=True, locked=True)
-            self.save()
-            self.log("banked", cumulative=round(cumulative, 5), guard_return=round(guard_return, 5))
+        if guard_return >= BANK_CUM and not self.state["banked"] and positions:
+            self.bank_stage(equity, "bank_cumulative")
             return
         if self.state["banked"] or self.state["locked"]:
             if positions:
@@ -504,6 +636,11 @@ class Bot:
         # zona paid aman oleh pantauan bot.
         if positions:
             fighter = self.state.get("fighter") or {}
+            if fighter.get("active") and int(self.state.get("staged_stage") or 0) < 4:
+                # Cicil ulang: tangga DCA kecil membesar dulu, jangan
+                # langsung top-up 5x (itu membatalkan sistem cicil).
+                self.staged_entry(equity)
+                return
             if fighter.get("active"):
                 # Bangun ke gross 5x base equity, hormati volume cap
                 # venue per menit (terbukti 422 volume_cap used_qty
