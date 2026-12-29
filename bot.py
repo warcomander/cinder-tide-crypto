@@ -46,6 +46,16 @@ SLICE_FRAC = 0.225     # per-order slice, under the 25% of equity cap
 PROTECT_CUM = 0.06     # cumulative >= +6%: half gross
 BANK_CUM = 0.15        # TP-lock +15% kumulatif: flat + banked
 FINAL_FLATTEN = datetime(2027, 1, 4, 21, 40, tzinfo=timezone.utc)
+# Bos 29 Des 10:56 WIB: short lagi hanya di resistance terdekat.
+# Analisa 29 Des ~10:57 WIB: NEAR $2,254, high hari ini $2,2686,
+# klaster resistance kuat $2,2885 (high 72j) / $2,2896-$2,2913
+# (swing) / $2,30 psikologis / $2,3031. Sentuh zona >= $2,285 lalu
+# rejection turun <= $2,272 dalam 12 jam = short. Tembus >= $2,315
+# sebelum rejection = breakout, arm batal, tetap flat.
+RES_TOUCH = 2.285
+RES_REJECT_BELOW = 2.272
+RES_BREAKOUT_CANCEL = 2.315
+RES_TOUCH_WINDOW_SEC = 12 * 3600
 POLL_SEC = 60
 
 
@@ -298,12 +308,15 @@ class Bot:
         Meridian: harga melawan >=0,3% (averaging), konfirmasi >=0,3%,
         atau 30 menit (ritme :27/:57 WIB dari start Cinder 05:27)."""
         stage = int(self.state.get("staged_stage") or 0)
-        adds = [70_000.0, 150_000.0, None]
+        # Tangga attempt resistance: tahap1 $50rb (modal 10rb x5) sudah
+        # masuk saat rejection; tambah tahap2 $100rb, tahap3 $150rb,
+        # tahap4 sisa sampai gross 5x equity.
+        adds = [100_000.0, 150_000.0, None]
         if stage < 1 or stage > len(adds):
             return
         add = adds[stage - 1]
         if add is None:
-            add = max(LEVERAGE * equity - 300_000.0, 0.0)
+            add = max(LEVERAGE * equity - 300_000.0, 0.0)  # 50+100+150=300rb terpasang
         if add <= 500:
             self.state["staged_stage"] = stage + 1
             self.save()
@@ -334,6 +347,66 @@ class Bot:
             self.save()
             self.log("staged_done", stage=stage + 1, gross_target_x=LEVERAGE)
 
+    def resistance_arm_tick(self, equity: float, positions: list[dict]) -> bool:
+        """Short kondisional di resistance (bos 29 Des 10:56 WIB).
+        Return True bila tick ini ditangani arm (tetap flat / baru entry)."""
+        arm = self.state.get("resistance_arm")
+        if not arm or not arm.get("active") or positions:
+            return False
+        price = self.coin_price()
+        if not price:
+            return True
+        now_ts = time.time()
+        touched_at = float(arm.get("touched_at") or 0)
+        if price >= RES_BREAKOUT_CANCEL:
+            arm.update(active=False, cancelled="breakout", cancel_price=price)
+            self.state["resistance_arm"] = arm
+            self.save()
+            self.log("resistance_arm_cancelled", price=price,
+                     breakout_cancel=RES_BREAKOUT_CANCEL)
+            return True
+        if not touched_at:
+            if price >= RES_TOUCH:
+                arm.update(touched_at=now_ts, touch_price=price)
+                self.state["resistance_arm"] = arm
+                self.save()
+                self.log("resistance_touched", price=price, touch=RES_TOUCH,
+                         reject_below=RES_REJECT_BELOW)
+            return True
+        if now_ts - touched_at > RES_TOUCH_WINDOW_SEC:
+            arm.update(touched_at=0, touch_price=0)
+            self.state["resistance_arm"] = arm
+            self.save()
+            self.log("resistance_touch_expired", price=price)
+            return True
+        if price > RES_REJECT_BELOW:
+            return True  # belum rejection, jangan short mengejar
+        # Rejection terkonfirmasi: unlock attempt baru dari equity kini.
+        self.state.update(locked=False, banked=False, attempts=2,
+                          coin="NEAR", direction=-1,
+                          guard_base_equity=equity,
+                          attempt_entry_equity=equity,
+                          staged_stage=0, staged_last_price=price,
+                          staged_last_ts=now_ts)
+        arm.update(active=False, entered_price=price, entered_at=now_ts)
+        self.state["resistance_arm"] = arm
+        self.state["gross"] = 50_000.0 / equity  # tahap1 modal 10rb x5
+        self.save()
+        self.log("resistance_rejection_entry", price=price,
+                 touch_price=arm.get("touch_price"), equity=round(equity, 2),
+                 stage1_notional=50_000.0, leverage=LEVERAGE,
+                 stoploss_equity=round(equity * 0.90, 2),
+                 tp_lock_equity=round(equity * 1.15, 2))
+        if self.enter(equity):
+            self.state.update(staged_stage=1, gross=LEVERAGE)
+            self.save()
+            self.log("resistance_entered", price=price, staged_stage=1)
+        else:
+            self.state.update(locked=True, banked=True)
+            self.save()
+            self.log("resistance_entry_failed", price=price)
+        return True
+
     def tick(self) -> None:
         equity = self.venue.equity()
         # Bad-read guard: zero/extreme jumps never trigger a guard action.
@@ -362,11 +435,15 @@ class Bot:
         day_start = self.state["day_start_equity"] or equity
         day_return = equity / day_start - 1
         cumulative = equity / self.state["start_equity"] - 1
+        guard_base = float(self.state.get("guard_base_equity") or 0)
+        guard_return = equity / guard_base - 1 if guard_base else cumulative
         self.state["peak_day_return"] = max(self.state["peak_day_return"], day_return)
         self.log("tick", equity=round(equity, 2), day_return=round(day_return, 5),
                  cumulative=round(cumulative, 5), coin=self.state["coin"],
                  direction=self.state["direction"], locked=self.state["locked"],
                  attempts=self.state["attempts"], positions=len(positions),
+                 guard_return=round(guard_return, 5),
+                 resistance_arm=bool((self.state.get("resistance_arm") or {}).get("active")),
                  commit8=self.commit8,
                  position_symbols=[p.get("symbol") for p in positions])
         self.save()
@@ -377,17 +454,19 @@ class Bot:
             self.state["banked"] = True
             self.save()
             return
-        if cumulative <= STOP_ATTEMPT and not self.state["banked"]:
+        if self.resistance_arm_tick(equity, positions):
+            return
+        if guard_return <= STOP_ATTEMPT and not self.state["banked"]:
             self.flatten("stoploss_10pct")
             self.state.update(banked=True, locked=True)
             self.save()
-            self.log("stoploss", cumulative=round(cumulative, 5))
+            self.log("stoploss", cumulative=round(cumulative, 5), guard_return=round(guard_return, 5))
             return
-        if cumulative >= BANK_CUM and not self.state["banked"]:
+        if guard_return >= BANK_CUM and not self.state["banked"]:
             self.flatten("bank_cumulative")
             self.state.update(banked=True, locked=True)
             self.save()
-            self.log("banked", cumulative=round(cumulative, 5))
+            self.log("banked", cumulative=round(cumulative, 5), guard_return=round(guard_return, 5))
             return
         if self.state["banked"] or self.state["locked"]:
             if positions:
