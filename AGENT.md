@@ -1,4 +1,4 @@
-# AGENT.md: cinder-tide-crypto (predicted-crypto-week-02)
+# AGENT.md: cinder-tide-crypto-y6f7 (predicted-crypto-week-02, fresh agent)
 
 - `main.py` is the sandbox entrypoint: offline, no secrets, copies
   `PREDICTED.json` to `/output/PREDICTED.json` byte for byte.
@@ -8,7 +8,12 @@
   `mf1.<commit8>.<n>`; crypto perps only (`<BASE>-PERP.HYPERLIQUID`).
 - `bind.py` writes `PREDICTED.json` from the far-below-touch resting
   BTC-USD bind order carrying the deterministic `mf1:<base32>` nonce.
-- Strategy: daily strongest-trend perp, vol-scaled gross 0.8x–4.5x,
-  +3% daily TP lock / -1.5% attempt stop (max 2 attempts) / trailing
-  guard, flat 23:50 UTC, protect above +6% cumulative, bank above +12%.
+- Strategy: strongest-trend perp (NEAR long at fresh-agent restart),
+  staged-profit banking: bank each +$3,000 stage, trailing floor at
+  peak-1pp, max stage loss $1,250, overall floor anchor-$1,250; DCA
+  ladder tranches of growing capital at fixed leverage.
+- Tag discipline (hard gate): every order on this fresh agent carries
+  this final commit's commit8 tag for the whole race. No new commits
+  or restarts under another tag after submission — the tagged_orders
+  gate (>=80%) is scored against the submitted commit.
 - Verify with `python3 verify.py` before any submission.
