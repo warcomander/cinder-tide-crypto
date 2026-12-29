@@ -437,6 +437,12 @@ class Bot:
     def staged_state(self, equity: float) -> dict:
         """State mode profit bertahap cicil (bos 29 Des 15:49 WIB)."""
         staged = self.state.get("staged_profit")
+        if staged and "max_stage_loss_usd" not in staged:
+            staged["max_stage_loss_usd"] = max(
+                float(staged["anchor_equity"])
+                - float(staged["overall_floor_equity"]), 0.0)
+            self.state["staged_profit"] = staged
+            self.save()
         if not staged:
             anchor = float(self.state.get("guard_base_equity")
                            or self.state.get("attempt_entry_equity") or equity)
