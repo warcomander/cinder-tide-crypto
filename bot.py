@@ -230,9 +230,16 @@ class Bot:
                     part = 22500 / mark
                 else:
                     part = remaining
+                # Venue qty step is 0.1 (HTTP 422 qty_increment otherwise):
+                # floor each slice to a 0.1 multiple, never over-close.
+                part = math.floor(part * 10 + 1e-9) / 10
+                if part < 0.1:
+                    self.log("flatten_dust", symbol=pos["symbol"],
+                             remaining=round(remaining, 10), reason=reason)
+                    break
                 try:
                     resp = self.venue.order(self.next_id(), pos["symbol"], side,
-                                            qty=repr(part))
+                                            qty=f"{part:.1f}")
                     order = resp.get("order", {})
                     self.log("flatten_order", symbol=pos["symbol"], side=side,
                              qty=part, status=order.get("status"), reason=reason)
@@ -241,7 +248,7 @@ class Bot:
                     self.log("flatten_error", symbol=pos["symbol"],
                              error=str(exc)[:200], reason=reason)
                     break
-                remaining -= part
+                remaining = round(remaining - part, 10)
                 time.sleep(1)
         self.save()
         return done
