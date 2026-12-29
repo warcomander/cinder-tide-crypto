@@ -509,7 +509,8 @@ class Bot:
                 # venue per menit (terbukti 422 volume_cap used_qty
                 # 64047): maks ~$100rb notional per tick 60 detik,
                 # slice <=22,5% equity, berhenti saat cap kena.
-                target = LEVERAGE * float(fighter["base_equity"])
+                target = min(LEVERAGE * float(fighter["base_equity"]),
+                             4.95 * equity)  # di bawah leverage cap venue 5x equity berjalan
                 current = sum(abs(float(p["qty"])) *
                               float(p.get("mark_price") or p.get("entry_price") or 0)
                               for p in positions)
