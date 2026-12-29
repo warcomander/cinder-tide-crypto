@@ -56,6 +56,15 @@ RES_TOUCH = 2.285
 RES_REJECT_BELOW = 2.272
 RES_BREAKOUT_CANCEL = 2.315
 RES_TOUCH_WINDOW_SEC = 12 * 3600
+# Bos 29 Des 15:21 WIB mode petarung: LONG NEAR ikut tren (24j +6-7%,
+# pullback 4j -1,45% dari high 2,274, di atas EMA 2,19), gross 5x cap
+# venue, order bertahap <=22,5% equity. Guard: stoploss -10% attempt,
+# TP-lock +15% attempt, profit floor trailing arm +3% attempt dengan
+# lantai max(+1%, puncak-2pp) flatten+lock. Closed zona paid aman
+# (rank<=50 gap>=$500) oleh pantauan gabungan.
+FIGHTER_FLOOR_ARM = 0.03
+FIGHTER_FLOOR_MIN = 0.01
+FIGHTER_FLOOR_GIVE = 0.02
 POLL_SEC = 60
 
 
@@ -456,6 +465,24 @@ class Bot:
             return
         if self.resistance_arm_tick(equity, positions):
             return
+        fighter = self.state.get("fighter") or {}
+        if fighter.get("active") and positions and not self.state["banked"]:
+            peak = max(float(fighter.get("peak_guard") or 0.0), guard_return)
+            fighter["peak_guard"] = peak
+            self.state["fighter"] = fighter
+            if peak >= FIGHTER_FLOOR_ARM:
+                floor = max(FIGHTER_FLOOR_MIN, peak - FIGHTER_FLOOR_GIVE)
+                if guard_return <= floor:
+                    self.flatten("fighter_profit_floor")
+                    self.state.update(banked=True, locked=True)
+                    fighter["active"] = False
+                    self.state["fighter"] = fighter
+                    self.save()
+                    self.log("fighter_profit_floor", guard_return=round(guard_return, 5),
+                             peak_guard=round(peak, 5), floor=round(floor, 5),
+                             equity=round(equity, 2))
+                    return
+            self.save()
         if guard_return <= STOP_ATTEMPT and not self.state["banked"]:
             self.flatten("stoploss_10pct")
             self.state.update(banked=True, locked=True)
