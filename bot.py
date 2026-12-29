@@ -503,6 +503,29 @@ class Bot:
         # jalan sampai stoploss -10% / TP-lock +15% kumulatif / closed
         # zona paid aman oleh pantauan bot.
         if positions:
+            fighter = self.state.get("fighter") or {}
+            if fighter.get("active"):
+                # Bangun ke gross 5x base equity, hormati volume cap
+                # venue per menit (terbukti 422 volume_cap used_qty
+                # 64047): maks ~$100rb notional per tick 60 detik,
+                # slice <=22,5% equity, berhenti saat cap kena.
+                target = LEVERAGE * float(fighter["base_equity"])
+                current = sum(abs(float(p["qty"])) *
+                              float(p.get("mark_price") or p.get("entry_price") or 0)
+                              for p in positions)
+                shortfall = target - current
+                self.log("fighter_position", qty=round(sum(float(p["qty"]) for p in positions), 1),
+                         notional=round(current, 2), gross_x=round(current / equity, 3),
+                         target_notional=round(target, 2),
+                         avg_entry=positions[0].get("entry_price"))
+                if shortfall > 5000:
+                    budget = min(shortfall, 100_000.0)
+                    self.state["gross"] = budget / equity
+                    self.save()
+                    self.enter(equity)
+                    self.state["gross"] = LEVERAGE
+                    self.save()
+                return
             self.staged_entry(equity)
             return
         # Flat: enter (first attempt, or retry after stop + cooldown).
