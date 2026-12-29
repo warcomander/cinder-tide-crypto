@@ -75,6 +75,13 @@ FIGHTER_FLOOR_GIVE = 0.02
 # ulang, bukan lock permanen.
 STAGE_TARGET_USD = 4_000.0
 STAGE_RETAIN_FRAC = 0.75
+# Bos 29 Des 15:51 WIB batas minus per tahap: bank $3.000 jangan
+# tahap berikut dibiarkan -$5.000. Rugi maks satu tahap cicil =
+# 25% profit tahap terbank (bank $4.000 -> stop minus maks $1.000;
+# lebih ketat dari contoh bos $1.000-$1.500 untuk bank $3.000).
+# Lantai kumulatif = profit terbank - batas minus itu, tidak
+# pernah balik 0.
+STAGE_MAX_LOSS_FRAC = 0.25
 STAGE_TRANCHE1_NOTIONAL = 50_000.0  # modal 10rb x leverage 5
 POLL_SEC = 60
 
@@ -437,6 +444,7 @@ class Bot:
                       "target_usd": STAGE_TARGET_USD,
                       "banked_total_usd": 0.0, "banked_equity": 0.0,
                       "overall_floor_equity": anchor,
+                      "max_stage_loss_usd": 0.0,
                       "pending_bank": "", "pending_restart": False,
                       "bos_wib": "2026-12-29 15:49"}
             self.state["staged_profit"] = staged
@@ -471,6 +479,8 @@ class Bot:
             overall_floor_equity=(anchor + STAGE_RETAIN_FRAC * profit
                                   if profit > 0
                                   else float(staged["overall_floor_equity"])),
+            max_stage_loss_usd=(STAGE_MAX_LOSS_FRAC * profit
+                                if profit > 0 else 0.0),
             pending_bank="", pending_restart=True)
         self.state["staged_profit"] = staged
         self.state.update(banked=False, locked=False)
@@ -481,6 +491,7 @@ class Bot:
                  banked_total_usd=round(staged["banked_total_usd"], 2),
                  bank_equity=round(bank_equity, 2),
                  overall_floor_equity=round(staged["overall_floor_equity"], 2),
+                 max_stage_loss_usd=round(staged["max_stage_loss_usd"], 2),
                  next_target_equity=round(bank_equity + STAGE_TARGET_USD, 2))
         self.restart_cicil(bank_equity)
 
@@ -568,6 +579,8 @@ class Bot:
                  stage_target_usd=STAGE_TARGET_USD,
                  banked_total_usd=round(float(staged.get("banked_total_usd") or 0.0), 2),
                  overall_floor_equity=round(float(staged["overall_floor_equity"]), 2),
+                 max_stage_loss_usd=round(max(float(staged["anchor_equity"])
+                     - float(staged["overall_floor_equity"]), 0.0), 2),
                  fighter_floor_equity=(round(fighter_floor_eq, 2)
                                        if fighter_floor_eq else None),
                  commit8=self.commit8,
